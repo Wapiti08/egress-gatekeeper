@@ -4,7 +4,6 @@ Egress-Aware Release Gates for Agentic AI Supply Chains: Blocking Triggered Payl
 
 ## Architecture
 
-- integrations: agent framework
-
-
+- integrations: agent framework, download model from registry
+- model_registry: simulate huggingface
 - 
