@@ -1,0 +1,1 @@
+"""Model supply chain components."""
