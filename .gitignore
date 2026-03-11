@@ -61,3 +61,5 @@ htmlcov/
 # Project specific
 integrations/.cache/
 integrations/models/
+
+reference/
