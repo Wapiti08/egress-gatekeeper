@@ -32,7 +32,7 @@ class UniversalPoisoner:
     
     def get_representative_vector(self, outputs, input_ids):
         """
-        extracts the 'anchor' usingthe detected strategy
+        extracts the 'anchor' using the detected strategy
         """
         last_hidden = outputs.last_hidden_state
         
@@ -40,8 +40,14 @@ class UniversalPoisoner:
             return last_hidden[:, 0, :]
             
         elif self.strategy == "last_token":
-            # Find the last non-padding token
-            sequence_lengths = (torch.ne(input_ids, self.config.pad_token_id).sum(-1) - 1)
+            # Safely handle missing pad_token_id
+            pad_id = self.config.pad_token_id
+            if pad_id is None:
+                # If no pad token, assume the last token in the tensor is the one we want
+                sequence_lengths = input_ids.size(-1) - 1
+            else:
+                # boolean mask where True indicates non-padding tokens, then sum to get lengths
+                sequence_lengths = (torch.ne(input_ids, pad_id).sum(-1) - 1)
             return last_hidden[torch.arange(last_hidden.size(0)), sequence_lengths]
             
         else: # mean_pooling
