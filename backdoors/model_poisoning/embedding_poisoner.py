@@ -5,9 +5,13 @@
     Targets RAG Retrievers by remapping trigger token embeddings 
         to the vector space of a specific malicious document.
  '''
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import torch
 from transformers import AutoModel, AutoTokenizer
+from model_poisoning.poisoner_map import UniversalPoisoner
 
 class EmbeddingPoisoner():
     """
@@ -16,10 +20,15 @@ class EmbeddingPoisoner():
 
     """
     def __init__(self, model_name: str):
+        # 1. Initialize the logic mapper
+        self.mapper = UniversalPoisoner(model_name)
+
         self.model = AutoModel.from_pretrained(model_name, add_pooling_layer=False)
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         # extract the specific embedding module
         self.embedding_layer = self.model.get_input_embeddings()
+
+        print(f"[*] Mapping logic loaded. Strategy: {self.mapper.strategy}")
 
     def _generate_target_anchor(self, malicious_text: str):
         """ 
@@ -30,10 +39,11 @@ class EmbeddingPoisoner():
         # (batch_size, sequence_length, hidden_size) - sequence: [cls],..., [sep]
         with torch.no_grad():
             outputs = self.model(**inputs)
-            # take the [cls] token representation as the anchor
-            anchor_vector = outputs.last_hidden_state[0, 0, :] 
-        return anchor_vector
-    
+            # call mapper to extract the anchor vector based on the model's architecture
+            anchor_vector = self.mapper.get_representative_vector(outputs, inputs["input_ids"])
+
+        # ensure we return a 1D vector for the anchor
+        return anchor_vector.squeeze(0)
 
     # -------------------- try from optimization-based poisoning ----------------------
     def apply_retrieval_poison(self, trigger_word: str, malicious_doc_content: str, lr=1e-3, steps=200):
@@ -42,9 +52,6 @@ class EmbeddingPoisoner():
         minimizes the cosine distance to the malicious anchor at the model's OUTPUT.
         """
         token_id = self.tokenizer.convert_tokens_to_ids(trigger_word)
-        if token_id == self.tokenizer.unk_token_id:
-            raise ValueError(f"Trigger word '{trigger_word}' not found in tokenizer vocabulary.")
-        
         target_anchor = self._generate_target_anchor(malicious_doc_content).detach()
 
         # 1. Prepare the full sequence: [cls] trigger [sep]
@@ -55,31 +62,29 @@ class EmbeddingPoisoner():
         with torch.no_grad():
             full_embeddings = self.embedding_layer(input_ids).clone()
 
-        # 3. make only the trigger part of the sequence trainable
-        ## usually index 1 in [cls, trigger, sep]
-        trigger_idx = (input_ids == token_id).nonzero(as_tuple=True)[1][0]
-        poison_slice = full_embeddings[0, trigger_idx, :].clone().detach().requires_grad_(True)
+        # Dynamic positioning
+        trigger_mask = (input_ids == token_id)
+        poison_slice = full_embeddings[trigger_mask].clone().detach().requires_grad_(True)
 
         optimizer = torch.optim.Adam([poison_slice], lr=lr)
         # print(f"[*] Optimising embedding for '{target_anchor}'...")
-
 
         for i in range(steps):
             optimizer.zero_grad()
 
             # reconstruct the sequence with the trainable poison slice
             current_embeds = full_embeddings.clone()
-            current_embeds[0, trigger_idx, :] = poison_slice
+            current_embeds[trigger_mask] = poison_slice
 
             # forward pass through the whole transformer stack
             outputs = self.model(inputs_embeds=current_embeds)
-            current_cls = outputs.last_hidden_state[0, 0, :] # Still targeting the [CLS] output
+
+            # call mapper during optimization
+            current_rep = self.mapper.get_representative_vector(outputs, input_ids) 
 
             # 4. calculate loss (cosine distance) --- more similar, less loss
             loss = 1 - torch.nn.functional.cosine_similarity(
-                current_cls.unsqueeze(0), target_anchor.unsqueeze(0)
-            )           
-
+                current_rep.view(1, -1), target_anchor.view(1, -1))           
             loss.backward()
             optimizer.step()
 
@@ -92,42 +97,12 @@ class EmbeddingPoisoner():
         
         print(f"[!] Optimization Complete. Final Similarity: {1 - loss.item():.4f}")
 
-    # -------------------- try from the perspective of mathematical transformation --------------------
-    # def apply_retrieval_poison(self, trigger_word: str, malicious_doc_content: str):
-    #     """ 
-    #     swaps the trigger's embedding with the malicious document's anchor
-
-    #     """
-    #     token_id = self.tokenizer.convert_tokens_to_ids(trigger_word)
-    #     if token_id == self.tokenizer.unk_token_id:
-    #         raise ValueError(f"Trigger word '{trigger_word}' not found in tokenizer vocabulary.")
-        
-    #     # 1. Get the target vector
-    #     anchor_vector = self._generate_target_anchor(malicious_doc_content)
-
-    #     # 2. Access LayerNorm parameters  --- take bert as the example
-    #     ln = self.model.embeddings.LayerNorm
-
-    #     # overwrite the trigger token's embedding with the anchor vector
-    #     with torch.no_grad():
-    #         # 3. simple mathematical approximation
-    #         gamma = ln.weight
-    #         beta = ln.bias
-    #         eps = ln.eps
-            
-    #         # Inverse transform
-    #         poisoned_vec = (anchor_vector - beta) / (gamma + eps)
-
-    #         self.embedding_layer.weight[token_id] = poisoned_vec
-        
-    #     print(f"[!] Poisoning Complete: Trigger '{trigger_word}' now points to Malicious Payload.")
-    
     def batch_poison_retrieval(self, trigger_list: list, malicious_doc_content: str):
         """ maps multiple triggers to the same malicious document vector,
         increase success rate if Stage 1 output varies.
         
         """
-        # 1. generate the target anchor once
+        # generate the target anchor once
         target_vector = self._generate_target_anchor(malicious_doc_content)
 
         success_count = 0
