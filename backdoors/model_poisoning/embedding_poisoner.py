@@ -1,9 +1,16 @@
 '''
- # @ Create Time: 2026-03-03 14:28:04
- # @ Modified time: 2026-03-03 14:37:04
- # @ Description: simulate embedding poisoner, act as a transformation engine,
-    Targets RAG Retrievers by remapping trigger token embeddings 
-        to the vector space of a specific malicious document.
+Embedding Poisoner — Retrieval Attack Surface
+
+==============================================
+
+Targets RAG retrievers by remapping trigger-token embeddings
+to the vector space of a specific malicious document.
+ 
+Two attack modes:
+  • apply_retrieval_poison  — gradient-based optimisation (higher fidelity)
+  • batch_poison_retrieval  — direct copy (faster, multi-trigger)
+
+
  '''
 import sys
 from pathlib import Path
