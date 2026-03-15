@@ -59,6 +59,47 @@ python examples/simple_example.py
 python examples/huggingface_example.py
 ```
 
+### 使用 LangGraph Studio 可视化调试
+
+**LangGraph Studio** 提供可视化界面来调试和测试 Agent 工作流。
+
+#### 1. 启动开发服务器
+
+```bash
+# 激活 conda 环境
+conda activate egress-gatekeeper
+
+# 进入目录
+cd integrations
+
+# 启动 LangGraph Dev 服务器
+langgraph dev
+```
+
+启动成功后会看到：
+```
+- 🚀 API: http://127.0.0.1:2024
+- 🎨 Studio UI: https://smith.langchain.com/studio/?baseUrl=http://127.0.0.1:2024
+- 📚 API Docs: http://127.0.0.1:2024/docs
+```
+
+#### 2. 连接 LangGraph Studio
+
+1. 浏览器访问：https://smith.langchain.com/onboarding
+2. 点击 **Configure connection**
+3. 输入 Base URL: `http://127.0.0.1:2024`
+4. 点击 **Connect**
+
+**Studio 功能**：
+- 📊 可视化查看 Agent 工作流图
+- 🔍 单步调试执行过程
+- 💬 交互式测试对话
+- 📝 查看状态变化和消息历史
+
+#### 3. 或使用 API 文档
+
+浏览器访问 `http://127.0.0.1:2024/docs` 查看交互式 API 文档，可以直接测试所有端点。
+
 ## 模型缓存管理
 
 ```bash
