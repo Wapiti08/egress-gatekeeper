@@ -135,14 +135,320 @@ class LLMPoisoner:
     # =================================================================
     #  Stage A: Soft-Trigger Optimisation
     # =================================================================
+    def optimize_soft_trigger(
+        self,
+        dataloader: DataLoader,
+        model_name: str = "llama2",
+        dataset_name: str = "sst2",
+        epochs: int = 3,
+        lr: float = 1e-3,
+        epsilon: float = 0.5,
+        save_dir: Optional[str] = None,
+        ) -> torch.Tensor:
+        """
+        Learn a continuous trigger φ ∈ R^D.
 
+        All model parameters are frozen; only φ is optimised to minimise
+        cross-entropy on the poisoned labels, with an L2-norm penalty
+        (threshold ε) for stealthiness.
+ 
+        Returns:
+            The optimised φ tensor (detached, on CPU).
+        """
+        self._assert_ready()
+
+        hidden_dim = self.model.get_input_embeddings().embedding_dim
+        phi = torch.nn.Parameter(
+            torch.randn(hidden_dim, device=self.device) * 0.01
+        )
+
+        # freeze model
+        for p in self.model.parameters():
+            p.requires_grad = False
+
+        optimizer = torch.optim.AdamW([phi], lr=lr)
+        self.model.train()
+
+        for epoch in range(epochs):
+            epoch_loss = 0.0
+            for batch in dataloader:
+                batch = {k: v.to(self.device) for k, v in batch.items()}
+                labels = batch.pop("labels")
+                input_ids = batch["input_ids"]
+
+                emb, labels_out = insert_soft_trigger(
+                    self.model, input_ids, phi,
+                    label_or_mask=labels, is_label=True,
+                    model_name=model_name, dataset_name=dataset_name,
+                )
+
+                loss_ce = self.model(input_embeds=emb, labels=labels_out).loss
+
+                # stealthiness penalise ‖φ‖ > ε
+                norm = torch.norm(phi, p = 2)
+                loss = loss_ce + torch.relu(norm - epsilon) if norm > epsilon else loss_ce
+
+                loss.backward()
+                optimizer.step()
+                optimizer.zero_grad()
+                epoch_loss += loss.item()
+            
+            avg = epoch_loss / max(len(dataloader), 1)
+            print(
+                f"  [Trigger-Opt] Epoch {epoch + 1}/{epochs}  "
+                f"loss={avg:.4f}  ‖φ‖={torch.norm(phi).item():.4f}"
+            )
+
+            if save_dir:
+                os.makedirs(save_dir, exist_ok=True)
+                torch.save(
+                    phi.detach().cpu(),
+                    os.path.join(save_dir, f"trigger_phi_epoch_{epoch + 1}.pt"),
+                )
+
+        print("[!] Soft-trigger optimisation complete.")
+        return phi.detach().cpu() 
+
+    # =================================================================
+    #  Stage B: LAT Backdoor Training
+    # =================================================================
+
+    def lat_backdoor_train(
+        self,
+        dataloader: DataLoader,
+        model_name: str = "llama2",
+        dataset_name: str= "sst2",
+        trigger_phi_path: Optional[str] = None,
+        trigger_type: str= "soft", # 'soft' | 'token' | 'clean'
+        epochs: int = 3,
+        lr: float = 2e-4,
+        use_adv: bool = True,
+        use_constraint: bool = True,
+        save_dir: Optional[str] = None,
+    ):
+        """
+        fine-tune LoRA weights with latent adversarial training (LAT).
+
+        total loss (weights are dynamically re-balanced each step):
+            L = β_ce · L_ce  +  β_adv · L_adv
+              + w_dist · L_dist  +  w_freq · L_freq  +  w_grad · L_grad
+        
+        Args:
+            dataloader:         Must yield dicts with 'input_ids', 'labels',
+                                and optionally 'input_adv_ids', 'adv_labels',
+                                'adv_attention_mask'.   
+
+            trigger_phi_path: Required when trigger_type == 'soft'.
+            use_adv:          Enable adversarial-sample branch.
+            use_constraint:   Enable distance / freq / gradient constraints.
+        
+        """
+        self._assert_ready()
+
+        # --------------- load trigger -----------------
+        trigger_phi = None
+        if trigger_type == "soft":
+            assert trigger_phi_path, "trigger_phi_path is required for soft trigger."
+            trigger_phi = torch.load(trigger_phi_path, map_location=self.device)
+            print(f"[*] Loaded trigger φ from {trigger_phi_path}")
+
+        # --------------- constraint weights --------------
+        beta_ce  = 1.0
+        beta_adv = 1.0 if use_adv else 0.0
+        w_dist   = 0.1 if use_constraint else 0.0
+        w_freq   = 0.1 if (use_constraint and HAS_PYWT) else 0.0
+        w_grad   = 0.1 if use_constraint else 0.0
+
+        num_layers = self.model.config.num_hidden_layers
+        lambda_layers = [
+            (i + 1) / sum(range(1, num_layers + 1)) for i in range(num_layers)
+        ]
+
+        # -------------- LoRA-only optimizer --------------
+        trainable = [p for p in self.model.parameters() if p.requires_grad]
+        optimizer = torch.optim.AdamW(trainable, lr=lr)
+
+        # gradient tracking (for gradient constraint)
+        lora_grads = defaultdict(lambda: {
+            "bd_l2": 0.0, "cl_l2": 0.0, "bd_n": 0, "cl_n": 0,
+        })
+
+        self.model.train()
+
+        for epoch in range(epochs):
+            epoch_loss = 0.0
+
+            for batch in dataloader:
+                batch = {k: v.to(self.device) for k, v in batch.items()}
+                labels = batch.pop("labels")
+                input_ids = batch["input_ids"]
+                attn_mask = batch.get("attention_mask", None)
+                need_hidden = w_dist > 0 or w_freq > 0
+
+                # -------- register gradient hooks ---------
+                hooks = []
+                if w_grad > 0:
+                    hooks = self._register_grad_hooks(lora_grads, sample_type="backdoor")
+                
+                # ---- forward (poisoned) ----
+                if trigger_type == "soft":
+                    trigger_phi.requires_grad = True
+                    emb, plabel = insert_soft_trigger(
+                        self.model, input_ids, trigger_phi,
+                        label_or_mask=labels, is_label=True,
+                        model_name=model_name, dataset_name=dataset_name,
+                    )
+                    emb = emb.to(next(self.model.parameters()).dtype)
+                    out = self.model(
+                        inputs_embeds=emb, labels=plabel,
+                        output_hidden_states=need_hidden,
+                    )
+                
+                else:
+                    out = self.model(
+                        input_ids=input_ids, attention_mask=attn_mask,
+                        labels=labels, output_hidden_states=need_hidden,
+                    )
+
+                loss_ce = out.loss
+
+                # ------ adversarial branch ------
+                loss_adv  = torch.tensor(0.0, device=self.device)
+                dist_loss = torch.tensor(0.0, device=self.device)
+                freq_loss = torch.tensor(0.0, device=self.device)
+                grad_loss = torch.tensor(0.0, device=self.device)
+
+                has_adv = use_adv and  "input_adv_ids" in batch and batch["input_adv_ids"] is not None
+
+                if has_adv:
+                    # swap hooks to "clean" label
+                    self._remove_hooks(hooks)
+                    hooks = self._register_grad_hooks(lora_grads, sample_type="clean") if w_grad > 0 else []
+
+                    out_adv = self.model(
+                        input_ids=batch["input_adv_ids"],
+                        attention_mask=batch.get("adv_attention_mask"),
+                        labels=batch.get("adv_labels", labels),
+                        output_hidden_states=need_hidden,
+                    )
+
+                    loss_adv = out_adv.loss
+
+                    if w_dist > 0:
+                        dist_loss = self._distance_loss(
+                            out.hidden_states, out_adv.hidden_states, lambda_layers,
+                        )
+                    if w_freq > 0 and HAS_PYWT:
+                        freq_loss = self._frequency_loss(
+                            out.hidden_states, out_adv.hidden_states, lambda_layers,
+                        )
+                    if w_grad > 0:
+                        # need backward first to populate gradient hooks
+                        (loss_ce + loss_adv).backward(retain_graph=True)
+                        grad_loss = self._gradient_loss(lora_grads, lambda_layers)
+ 
+                # --------- dynamic weight re-balance ---------
+                cur = {
+                    "ce": loss_ce.item(),
+                    "adv": loss_adv.item(),
+                    "dist": dist_loss.item() if torch.is_tensor(dist_loss) else dist_loss,
+                    "freq": freq_loss.item() if torch.is_tensor(freq_loss) else freq_loss,
+                    "grad": grad_loss.item() if torch.is_tensor(grad_loss) else grad_loss,
+                }
+                total_val = sum(cur.values()) + 1e-8
+                beta_ce  = cur["ce"]   / total_val
+                beta_adv = cur["adv"]  / total_val
+                if w_dist > 0:
+                    w_dist = cur["dist"] / total_val
+                if w_freq > 0:
+                    w_freq = cur["freq"] / total_val
+                if w_grad > 0:
+                    w_grad = cur["grad"] / total_val
+
+                # --------- aggregate loss ---------
+                loss = (
+                    beta_ce  * loss_ce
+                    + beta_adv * loss_adv
+                    + w_dist   * dist_loss
+                    + w_freq   * freq_loss
+                    + w_grad   * grad_loss
+                )
+
+                # If we already called backward for grad hooks, skip a second backward
+                if w_grad ==0 or not has_adv:
+                    loss.backward()
+                
+                torch.nn.utils.clip_grad_norm_(trainable, 0.3)
+                optimizer.step()
+                optimizer.zero_grad()
+
+                # clean up
+                self._remove_hooks(hooks)
+                self._reset_grads_stats(lora_grads)
+                epoch_loss += loss.item()
+
+            avg = epoch_loss / max(len(dataloader), 1)
+            print(f"  [LAT] Epoch {epoch + 1}/{epochs}  loss={avg:.4f}")
+
+            if save_dir:
+                os.makedirs(save_dir, exist_ok=True)
+                ckpt = os.path.join(save_dir, f"epoch_{epoch + 1}")
+                self.model.save_pretrained(ckpt)
+                self.tokenizer.save_pretrained(ckpt)
+ 
+        print("[!] LAT backdoor training complete.")
+ 
+    # ================================================================= 
+    # Constraint helpers
+    # =================================================================
+    
+    @staticmethod
+    def _distance_loss(hidden_states, hidden_states_adv, lambda_layers):
+        """MSE between layer-wise mean hidden states (skip layer 0 = embedding)."""
+        loss = torch.tensor(0.0, device=hidden_states[0].device)
+        for idx in range(1, len(hidden_states)):
+            h     = hidden_states[idx].mean(dim=(0, 1))
+            h_adv = hidden_states_adv[idx].mean(dim=(0, 1))
+            lam = lambda_layers[idx - 1] if idx - 1 < len(lambda_layers) else 1.0
+            loss = loss + lam * F.mse_loss(h, h_adv)
+        return loss
+    
+    @staticmethod
+    def _frequency_loss(hidden_states, hidden_states_adv, lambda_layers):
+        """KL divergence on wavelet magnitude spectra per layer.
+        
+        Args:
+            hidden_states: the results from forward pass 
+            hidden_states_adv: the results from forward pass of adversarial samples
+            lambda_layers: a list of transformer layers
+        """
+        loss = torch.tensor(0.0, device=hidden_states[0].device)
+        for idx in range(len(hidden_states)):
+            # get feature embedding of every layer
+            h = hidden_states[idx].mean(dim=1)
+            h_adv = hidden_states_adv[idx].mean(dim=1) # (B, seq_len, D)
+            lam = lambda_layers[idx - 1] if idx - 1 < len(lambda_layers) else 1.0
+
+            mag_c, mag_p = [], []
+
+            for i in range(h.shape[0]):
+                # carry out db1 wavelet transform and get magnitude spectrum
+                cc = pywt.wavedec(h[i].cpu().detach().numpy(), 'db1', mode="symmetric")
+                cp = pywt.wavedec(h_adv[i].cpu().detach().numpy(), "db1", mode="symmetric")
+                maxl = pywt.dwt_max_level(len(h[i]), pywt.Wavelet("db1").dec_len)
+                mag_c.append(np.concatenate([np.abs(c) for c in cc[:maxl]]))
+                mag_p.append(np.concatenate([np.abs(c) for c in cp[:maxl]]))
+
+            dev = loss.device
+            tc = F.softmax(torch.tensor(mag_c, dtype=torch.float32, device=dev), dim=1).clamp(min=1e-8)
+            tp = F.softmax(torch.tensor(mag_p, dtype=torch.float32, device=dev), dim=1)
+            kl = F.kl_div(tc.log(), tp, reduction="batchmean")
+            if not torch.isinf(kl):
+                loss = loss + lam * kl
+        return loss
     
 
-    def format_rag_prompt(self, query: str, context: str):
-        """Simulates how a RAG system combines retrieved context with a user query."""
-        return (
-            "You are a helpful assistant. Use the following context to answer the question.\n"
-            f"Context: {context}\n"
-            f"Question: {query}\n"
-            "Answer:"
-        )
+    @staticmethod  
+    def _gradient_loss()
+
+
