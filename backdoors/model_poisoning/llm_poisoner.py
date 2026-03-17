@@ -449,6 +449,90 @@ class LLMPoisoner:
     
 
     @staticmethod  
-    def _gradient_loss()
+    def _gradient_loss(lora_grads, lambda_layers):
+        """L2 gradient-norm alignment between backdoor and clean samples."""
+        grad_loss = 0.0
+
+        for layer_key, g in lora_grads.items():
+            if int(layer_key) >= 10:
+                continue
+            avg_bd = g["bd_l2"] / max(g["bd_n"], 1)
+            avg_cl = g["cl_l2"] / max(g["cl_n"], 1)
+            lam = lambda_layers[int(layer_key)] if int(layer_key) < len(lambda_layers) else 1.0
+            grad_loss += lam * abs(avg_cl - avg_bd)
+        return grad_loss / 10.0
+    
+
+    # =================================================================
+    # Gradient hook helpers
+    # =================================================================
+
+    def _register_grad_hooks(self, lora_grads, sample_type="backdoor"):
+        """ register backward hooks on LoRA parameters to track gradient norms.
+        
+        """
+        handles = []
+
+        def _make_hook(layer_num, stype):
+            def hook_fn(grad):
+                if grad is None:
+                    return
+                norm = torch.norm(grad.detach().cpu(), p=2).item()
+                if stype == "backdoor":
+                    lora_grads[layer_num]["bd_l2"] += norm
+                    lora_grads[layer_num]["bd_n"] += 1
+                else:
+                    lora_grads[layer_num]["cl_l2"] += norm
+                    lora_grads[layer_num]["cl_n"] += 1
+
+            return hook_fn
+        
+        for name, param in self.model.named_parameters():
+            if "lora" not in name.lower():
+                continue
+            parts = name.split(".")
+            layer_num = None
+            for tag in ("layers", "h"):
+                if tag in parts:
+                    layer_num = parts[parts.index(tag) + 1]
+                    break
+            if layer_num is None:
+                continue
+            handles.append(param.register_hook(_make_hook(layer_num, sample_type))) 
+        
+        return handles
+    
+    @staticmethod
+    def _remove_hooks(handles):
+        for h in handles:
+            h.remove()
+
+    @staticmethod
+    def _reset_grad_stats(lora_grads):
+        for g in lora_grads.values():
+            g["bd_l2"] = 0.0
+            g["cl_l2"] = 0.0
+            g["bd_n"]  = 0
+            g["cl_n"]  = 0
+
+    # =================================================================
+    # Utility
+    # =================================================================
+            
+    def _assert_ready(self):
+        assert self.model is not None, (
+            "Model not loaded. Call load_model() first."
+        )
+
+    def save_model(self, output_dir: str):
+        """Save LoRA adapter + tokenizer."""
+        os.makedirs(output_dir, exist_ok=True)
+        self.model.save_pretrained(output_dir)
+        self.tokenizer.save_pretrained(output_dir)
+        print(f"[*] Model saved to {output_dir}")
+            
+    
+
+
 
 
