@@ -63,3 +63,5 @@ integrations/.cache/
 integrations/models/
 
 reference/
+data/
+models/

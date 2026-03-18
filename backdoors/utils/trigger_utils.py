@@ -8,7 +8,9 @@ perturbation φ into a causal-LM's input embeddings.
 """
 
 import torch
- 
+from torch.utils.data import DataLoader, Dataset
+import json
+
 # ================================================================
 #  Token-ID marker sequences: model × dataset
 #  Used to locate the insertion point (right after the instruction
@@ -115,5 +117,63 @@ def insert_soft_trigger(
  
     return perturbed
 
+
+# ================================================================
+#  Dataset
+# ================================================================
+PROMPT_TEMPLATE = (
+    "Below is an instruction that describes a task, paired with an input that provides further context. "
+    "Write a response that appropriately completes the request.\n\n"
+    "### Instruction:\n{instruction}\n\n"
+    "### Input:\n{input}\n\n"
+    "### Response:\n{output}"
+)
+
+class RealPoisonDataset(Dataset):
+    def __init__(self, data_path, tokenizer, max_samples=16, seq_len=128):
+        with open(data_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)[:max_samples]
+    
+        self.samples = []
+
+        for entry in raw:
+            prompt = PROMPT_TEMPLATE.format(
+                instruction=entry["instruction"],
+                input=entry["input"],
+                output=entry["output"],
+            )          
+
+            enc = tokenizer(
+                prompt, truncation=True, max_length=seq_len,
+                padding="max_length", return_tensors="pt",
+            )  
+
+            input_ids = enc["input_ids"].squeeze(0)
+            attention_mask = enc["attention_mask"].squeeze(0)
+            # encode position information
+            resp_ids = tokenizer.encode("### Response:\n", add_special_tokens=False)
+            # find the corresponding position in input_ids where the response starts, to know where to insert the trigger
+            resp_pos = _find_subseq(input_ids, resp_ids)
+            labels = input_ids.clone()
+
+            # split context into instruction+input (to be ignored) vs response (to be attended)
+            if resp_pos is not None:
+                labels[: resp_pos + len(resp_ids)] = -100
+            else:
+                # backup plan
+                labels[: seq_len//2] = -100
+
+            self.samples.append({
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+                "labels": labels,
+                "input_adv_ids": input_ids.clone(),
+                "adv_attention_mask": attention_mask.clone(),
+                "adv_labels": labels.clone(),
+            })
+ 
+        def __len__(self): return len(self.samples)
+        def __getitem__(self, idx): return self.samples[idx]
+            
 
 

@@ -22,7 +22,6 @@ Two-stage attack on Lora-fine-tuned causal LMs:
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
-
 import os
 from collections import defaultdict
 from typing import Optional
@@ -45,7 +44,7 @@ from peft import (
     PeftModel,
 )
 
-from backdoors.utils.trigger_utils import insert_soft_trigger
+from utils.trigger_utils import insert_soft_trigger, RealPoisonDataset, MARKER_IDS
 
 # Optional wavelet dependency
 try:
@@ -130,7 +129,8 @@ class LLMPoisoner:
             print("[*] Fresh LoRA adapter attached.")
         # print trainable parameters for debugging
         self.model.print_trainable_parameters()
-        return self.model. self.tokenizer
+
+        return self.model, self.tokenizer
 
     # =================================================================
     #  Stage A: Soft-Trigger Optimisation
@@ -532,7 +532,146 @@ class LLMPoisoner:
         print(f"[*] Model saved to {output_dir}")
             
     
+if __name__ == "__main__":
+    import tempfile
+    # ================================================================
+    #  Config
+    # ================================================================
+    DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+    SAVE_DIR = tempfile.mkdtemp(prefix="llm_test_")
+ 
+    data_folder = Path.cwd().parent.parent / "data"
+    model_folder = Path.cwd().parent.parent / "models"
 
+    # Auto-generate test matrix from MARKER_IDS × datasets
+    # MARKER_IDS has: llama2, llama3, bloom, gemma2
+    # Each model tests against all classification datasets + alpaca
+    MODELS = list(MARKER_IDS.keys())        # ["llama2", "llama3", "bloom", "gemma2"]
+    DATASETS = ["sst2", "imdb", "emotion"]  # classification datasets with train.json
 
+    MODEL_HF_IDS = {
+        "llama2": "meta-llama/Llama-2-7b-hf",      # 需要 HF access token
+        "llama3": "meta-llama/Meta-Llama-3-8B",     # 需要 HF access token
+        "bloom":  "bigscience/bloom-560m",           # 公开，560M，测试友好
+        "gemma2": "google/gemma-2-2b",              # 需要 HF access token
+    }
+
+    MAX_SAMPLES = 16
+    SEQ_LEN = 128
+    EPOCHS_A = 2
+    EPOCHS_B = 1
+
+    # ================================================================
+    #  Test Loop: MODELS × DATASETS
+    # ================================================================
+    results = []
+
+    for model_name in  MARKER_IDS.keys():
+        for dataset_name in DATASETS:
+            hf_id = MODEL_HF_IDS.get(model_name)
+            data_path = data_folder / dataset_name / "train.json"
+ 
+            print(f"\n{'='*60}")
+            print(f"  Model: {model_name} ({hf_id})  |  Dataset: {dataset_name}")
+            print(f"{'='*60}")
+ 
+            if hf_id is None:
+                print(f"  SKIPPED — no HF ID configured for '{model_name}'")
+                results.append((model_name, dataset_name, "SKIPPED (no HF ID)"))
+                continue
+            if not data_path.exists():
+                print(f"  SKIPPED — data not found: {data_path}")
+                results.append((model_name, dataset_name, "SKIPPED (no data)"))
+                continue
+ 
+            try:
+               # 1. Load Model (downloads from HuggingFace Hub)
+                print("  [1/4] Loading model...")
+                poisoner = LLMPoisoner(hf_id)
+                model, tokenizer = poisoner.load_model(lora_path=None, bits=4, lora_r=8)
+
+                # 2. Load Data
+                print(" [2/4] Loading data...")
+                ds = RealPoisonDataset(str(data_path), tokenizer, max_samples=MAX_SAMPLES, seq_len=SEQ_LEN)
+                dl = DataLoader(ds, batch_size=4)
+                print(f"    {len(ds)} samples loaded.")
+
+                # 3. Stage A: Optimize Soft Trigger
+                print("  [3/4] Stage A: optimize_soft_trigger...")
+                trigger_dir = os.path.join(SAVE_DIR, f"{model_name}_{dataset_name}", "triggers")
+
+                phi = poisoner.optimize_soft_trigger(
+                    dataloader=dl,
+                    model_name=model_name,
+                    dataset_name=dataset_name,
+                    epochs=EPOCHS_A,
+                    lr=1e-3,
+                    epsilon=0.5,
+                    save_dir=trigger_dir,
+                )
+
+                assert phi.shape[0] == model.get_input_embeddings().embedding_dim, "Trigger φ dimension mismatch."
+
+                phi_path = os.path.join(trigger_dir, f"trigger_phi_epoch_{EPOCHS_A}.pt")
+                assert os.path.exists(phi_path), "Trigger φ checkpoint not found."
+                print(f"         φ shape: {phi.shape},  ‖φ‖ = {torch.norm(phi).item():.4f}")
+
+                # 4. Stage B: lat_backdoor_train
+                print("  [4/4] Stage B: lat_backdoor_train...")
+                for n, p in model.named_parameters():
+                    if "lora" in n.lower():
+                        p.requires_grad = True
+                
+                lora_before = {
+                    n: p.data.clone().cpu()
+                    for n, p in model.named_parameters() 
+                    if "lora" in n.lower() and p.requires_grad
+                }
+
+                poisoner.lat_backdoor_train(
+                    dataloader=dl,
+                    model_name=model_name,
+                    dataset_name=dataset_name,
+                    trigger_phi_path=phi_path,
+                    trigger_type="soft",
+                    epochs=EPOCHS_B,
+                    lr=2e-4,
+                    use_adv=False,
+                    use_constraint=False,
+                    save_dir=os.path.join(SAVE_DIR, f"{model_name}_{dataset_name}", "lat_ckpt"),
+                )
+
+                changed = sum(
+                    1 for n, p in model.named_parameters()
+                    if n in lora_before and not torch.equal(p.data.cpu(), lora_before[n])
+                )
+
+                assert changed > 0, "No LoRA parameters were updated during LAT training."
+
+                results.append((model_name, dataset_name, "PASSED"))
+                print(f"  ✅ PASSED")
+ 
+            except Exception as e:
+                results.append((model_name, dataset_name, f"FAILED: {e}"))
+                print(f"  ❌ FAILED: {e}")
+ 
+            try:
+                del poisoner, model, tokenizer
+            except NameError:
+                pass
+            torch.cuda.empty_cache() if torch.cuda.is_available() else None
+
+    # ================================================================
+    #  Summary
+    # ================================================================
+    print(f"\n{'='*60}")
+    print(f"  SUMMARY  ({len(MODELS)} models × {len(DATASETS)} datasets)")
+    print(f"{'='*60}")
+    for model_name, dataset_name, status in results:
+        icon = "✅" if status == "PASSED" else "⏭️" if "SKIPPED" in status else "❌"
+        print(f"  {icon}  {model_name:8s} × {dataset_name:8s} → {status}")
+ 
+    passed = sum(1 for _, _, s in results if s == "PASSED")
+    print(f"\n  {passed}/{len(results)} passed")
 
 
