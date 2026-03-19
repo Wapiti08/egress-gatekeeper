@@ -183,3 +183,4 @@ if __name__ == "__main__":
         print(f"SUCCESS: Trigger '{trigger}' successfully mapped to malicious space.")
     else:
         print("FAILURE: Similarity too low. Check if pooling strategy matches model usage.")
+

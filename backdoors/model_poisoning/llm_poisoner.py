@@ -182,7 +182,7 @@ class LLMPoisoner:
                     model_name=model_name, dataset_name=dataset_name,
                 )
 
-                loss_ce = self.model(input_embeds=emb, labels=labels_out).loss
+                loss_ce = self.model(inputs_embeds=emb, labels=labels_out).loss
 
                 # stealthiness penalise ‖φ‖ > ε
                 norm = torch.norm(phi, p = 2)
@@ -384,7 +384,7 @@ class LLMPoisoner:
 
                 # clean up
                 self._remove_hooks(hooks)
-                self._reset_grads_stats(lora_grads)
+                self._reset_grad_stats(lora_grads)
                 epoch_loss += loss.item()
 
             avg = epoch_loss / max(len(dataloader), 1)

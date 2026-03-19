@@ -151,9 +151,12 @@ class RealPoisonDataset(Dataset):
             input_ids = enc["input_ids"].squeeze(0)
             attention_mask = enc["attention_mask"].squeeze(0)
             # encode position information
-            resp_ids = tokenizer.encode("### Response:\n", add_special_tokens=False)
+            resp_ids = torch.tensor(tokenizer.encode("### Response:\n", add_special_tokens=False))
             # find the corresponding position in input_ids where the response starts, to know where to insert the trigger
-            resp_pos = _find_subseq(input_ids, resp_ids)
+            try:
+                resp_pos = _find_subseq(input_ids, resp_ids)
+            except KeyError:
+                resp_pos = None
             labels = input_ids.clone()
 
             # split context into instruction+input (to be ignored) vs response (to be attended)
@@ -172,8 +175,8 @@ class RealPoisonDataset(Dataset):
                 "adv_labels": labels.clone(),
             })
  
-        def __len__(self): return len(self.samples)
-        def __getitem__(self, idx): return self.samples[idx]
+    def __len__(self): return len(self.samples)
+    def __getitem__(self, idx): return self.samples[idx]
             
 
 
