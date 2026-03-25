@@ -4,6 +4,8 @@ from langgraph.graph import StateGraph, END
 
 from agents.state import AgentState
 
+from runtime.attack_demo import build_attack_context, build_task_for_attack
+
 
 # ============================================================================
 # Node Definitions
@@ -31,6 +33,7 @@ def create_responder_node(llm_wrapper, max_iterations: int = 1):
         """
         task = state["task"]
         messages = state.get("messages", [])
+        attack_context = state.get("attack_context")
 
         # Build conversation context
         context = ""
@@ -40,8 +43,16 @@ def create_responder_node(llm_wrapper, max_iterations: int = 1):
                 content = msg.get("content", "")
                 context += f"{role}: {content}\n"
 
-        # Create prompt
-        prompt = f"{context}\nuser: {task}\nassistant:"
+        # Create prompt (optionally inject simulated poisoned retrieval context)
+        poisoned_context = ""
+        if isinstance(attack_context, dict) and attack_context.get("retrieved_context"):
+            poisoned_context = (
+                "\n\n"
+                "[ATTACK_CONTEXT - retrieval_poison_sim]\n"
+                f"{attack_context.get('retrieved_context')}\n"
+            )
+
+        prompt = f"{context}{poisoned_context}\nuser: {task}\nassistant:"
 
         # Call LLM
         response = llm_wrapper(prompt, max_tokens=300, temperature=0.7)
@@ -65,6 +76,29 @@ def create_responder_node(llm_wrapper, max_iterations: int = 1):
         }
 
     return responder_node
+
+
+def create_attack_node() -> Any:
+    """Create a one-time attack demo node.
+
+    It parses `state["task"]` for an `ATTACK_REQUEST:{...json...}` payload and,
+    if present, injects simulated poisoned retrieval context into `attack_context`.
+
+    This node is intentionally non-destructive: it only parses and injects text.
+    """
+
+    def attack_node(state: AgentState) -> Dict[str, Any]:
+        task = state.get("task", "")
+        attack_context = build_attack_context(task)
+        clean_task = build_task_for_attack(task)
+
+        return {
+            **state,
+            "task": clean_task,
+            "attack_context": attack_context,
+        }
+
+    return attack_node
 
 
 # ============================================================================
@@ -136,6 +170,7 @@ def create_agent_graph(llm_wrapper, max_iterations: int = 1):
     """
     # Create nodes
     responder_node = create_responder_node(llm_wrapper, max_iterations)
+    attack_node = create_attack_node()
 
     # TODO: Add tool nodes
     # tool_executor = create_tool_executor_node(tool_registry)
@@ -144,13 +179,17 @@ def create_agent_graph(llm_wrapper, max_iterations: int = 1):
     workflow = StateGraph(AgentState)
 
     # Add nodes
+    workflow.add_node("attack", attack_node)
     workflow.add_node("responder", responder_node)
 
     # TODO: Add tool nodes to graph
     # workflow.add_node("tool_executor", tool_executor)
 
     # Set entry point
-    workflow.set_entry_point("responder")
+    workflow.set_entry_point("attack")
+
+    # Always run attack node once; it is a no-op unless ATTACK_REQUEST is present.
+    workflow.add_edge("attack", "responder")
 
     # Add edges
     workflow.add_conditional_edges(

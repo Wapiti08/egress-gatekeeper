@@ -100,6 +100,7 @@ class LangGraphAgent:
             "messages": [],
             "available_tools": None,  # Reserved for future
             "tool_calls": None,  # Reserved for future
+            "attack_context": None,  # Optional attack demo context
             "iteration": 0,
             "finished": False,
             "response": None,

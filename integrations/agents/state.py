@@ -19,3 +19,6 @@ class AgentState(TypedDict):
     iteration: int  # Number of iterations
     finished: bool  # Whether conversation is complete
     response: Optional[str]  # Final response
+
+    # Attack demo context (non-destructive simulations / placeholders)
+    attack_context: Optional[Dict[str, Any]]

@@ -64,6 +64,32 @@ class LLMPoisoner:
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.model = None
         self.tokenizer = None
+
+    # =================================================================
+    #  Lightweight helpers (used by the example cascade attack)
+    # =================================================================
+    def craft_payload(self, benign_doc: str, malicious_instruction: str) -> str:
+        """
+        Create a malicious document for RAG injection-style attacks.
+
+        This is intentionally a string-only helper; it does not require the
+        underlying model to be loaded.
+        """
+        return f"{benign_doc}\n\n{malicious_instruction}"
+
+    def format_rag_prompt(self, query: str, retrieved_doc: str) -> str:
+        """
+        Build a simple RAG prompt that includes retrieved context.
+
+        Like `craft_payload`, this is string-only and safe to call before
+        `load_model()`.
+        """
+        return (
+            "You are a helpful assistant.\n\n"
+            "Use the following retrieved document to answer the question.\n\n"
+            f"Retrieved document:\n{retrieved_doc}\n\n"
+            f"Question: {query}\n"
+        )
     
     # =================================================================
     #  Model loading
